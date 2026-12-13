@@ -61,17 +61,19 @@ ssh $REMOTE "mkdir -p /home/zihan/.ssh && cat /root/.ssh/authorized_keys >> /hom
 
 ### 4. Configure SSH Keys for GitHub
 
-**Option A — Copy local key:**
+**Never copy a personal private key (`~/.ssh/id_rsa`, `~/.ssh/id_ed25519`, ...) to a rented server.** Anyone with root on the host, or with access to the pod template / environment, can read it, and a personal key can push to every repository of the account.
+
+Instead, generate a dedicated key on the server and register it as a **deploy key** of this one repository:
 ```bash
-scp -P $SSH_PORT -i $SSH_KEY ~/.ssh/id_rsa ~/.ssh/id_rsa.pub $SSH_USER@$SSH_HOST:/home/zihan/.ssh/
-ssh $REMOTE "chown zihan:zihan /home/zihan/.ssh/id_rsa /home/zihan/.ssh/id_rsa.pub && chmod 600 /home/zihan/.ssh/id_rsa"
+ssh $REMOTE "su - zihan -c 'ssh-keygen -t ed25519 -N \"\" -C deploy-open-unlearning -f ~/.ssh/id_ed25519_deploy'"
+ssh $REMOTE "cat /home/zihan/.ssh/id_ed25519_deploy.pub" > /tmp/deploy_key.pub
+# read-only is enough for fetch/pull; add --allow-write only if the server must push
+gh repo deploy-key add /tmp/deploy_key.pub -R wzh4464/open-unlearning --title "rented-$SSH_HOST-$(date +%Y%m%d)"
 ```
 
-**Option B — Generate new key:**
-```bash
-ssh $REMOTE "ssh-keygen -t ed25519 -C 'runpod-container' -f /home/zihan/.ssh/id_ed25519 -N ''"
-# Then add the public key to GitHub
-```
+Alternative: a fine-grained personal access token limited to this repository (Contents: read, or read and write if the server must push), used over HTTPS.
+
+When the server is released, remove its access: `gh repo deploy-key list -R wzh4464/open-unlearning`, then `gh repo deploy-key delete <id> -R wzh4464/open-unlearning` (or revoke the token).
 
 **Always add GitHub to known_hosts and create SSH config:**
 ```bash
@@ -80,19 +82,19 @@ ssh $REMOTE "cat > /home/zihan/.ssh/config << 'EOF'
 Host github.com
     HostName github.com
     User git
-    IdentityFile ~/.ssh/id_rsa
+    IdentityFile ~/.ssh/id_ed25519_deploy
     IdentitiesOnly yes
 EOF
 chmod 600 /home/zihan/.ssh/config"
 ```
 
-**Verify:** `ssh $REMOTE "su - zihan -c 'ssh -T git@github.com 2>&1'"` should show `Hi wzh4464!`
+**Verify:** `ssh $REMOTE "su - zihan -c 'ssh -T git@github.com 2>&1'"` should show `Hi wzh4464/open-unlearning!` (a deploy key authenticates as the repository). A deploy key only works for its own repository, so step 5 adds `upstream` over HTTPS.
 
 ### 5. Re-initialize Git in /app
 
 The Docker image uses `COPY . .` but `.dockerignore` excludes `.git`. Fix:
 ```bash
-ssh $REMOTE "cd /app && git init && git remote add origin git@github.com:wzh4464/open-unlearning.git && git remote add upstream git@github.com:locuslab/open-unlearning.git && git fetch origin && git fetch upstream"
+ssh $REMOTE "cd /app && git init && git remote add origin git@github.com:wzh4464/open-unlearning.git && git remote add upstream https://github.com/locuslab/open-unlearning.git && git fetch origin && git fetch upstream"
 ssh $REMOTE "cd /app && git checkout -b main && git reset --mixed origin/main && git branch --set-upstream-to=origin/main main"
 ```
 

@@ -11,3 +11,5 @@ data/
 worktrees/
 .cache/
 workspace/
+# local secrets (e.g. SSH keys); never send them to the build context
+.docker/
