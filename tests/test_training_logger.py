@@ -102,7 +102,7 @@ class TestStepRegistration:
         assert record is not None
         assert record.step_id == 1
         assert record.eta == 0.01
-        assert torch.equal(record.u, u)
+        torch.testing.assert_close(record.u, u.bfloat16(), rtol=0, atol=0)
 
     def test_register_step_with_model(self, temp_log_dir, simple_model):
         """Test step registration with model (computes u automatically)"""
@@ -145,7 +145,7 @@ class TestStepRegistration:
         )
 
         record = logger.step_log.get(1)
-        assert torch.equal(record.gbar, gbar)
+        torch.testing.assert_close(record.gbar, gbar.bfloat16(), rtol=0, atol=0)
 
     def test_register_step_with_batch_data(self, temp_log_dir, batch_data):
         """Test step registration with batch data"""
@@ -261,6 +261,72 @@ class TestMemoryManagement:
 
 class TestSaveLoad:
     """Test save and load functionality"""
+
+    def test_epoch_checkpoints_are_spaced_and_restart_each_epoch(self, temp_log_dir):
+        logger = TrainingLogger(
+            log_dir=temp_log_dir, steps_per_epoch=10, checkpoints_per_epoch=4
+        )
+        for step in range(1, 21):
+            logger.register_step(step, step, 0.01)
+            if step in (10, 20):
+                logger.on_epoch_end(step // 10 - 1, step)
+        logger.save_to_disk()
+
+        assert logger.get_epoch_checkpoints() == {
+            0: [3, 5, 8, 10],
+            1: [13, 15, 18, 20],
+        }
+        assert len(list(temp_log_dir.glob("step_records_chunk_*.pkl"))) == 8
+
+    def test_incremental_load_keeps_latest_steps_in_bounded_buffer(self, temp_log_dir):
+        writer = TrainingLogger(log_dir=temp_log_dir, sync_mode=True)
+        for step in (2, 20, 100):
+            writer.register_step(step, step, 0.01, u=torch.tensor([float(step)]))
+
+        reader = TrainingLogger(log_dir=temp_log_dir, max_steps=2)
+        reader.load_from_disk(load_tensors=True)
+        assert [record.step_id for record in reader.step_log.buffer] == [20, 100]
+        assert reader.step_log[100].u.item() == 100
+
+    @pytest.mark.parametrize("interval", [1, 2])
+    def test_final_save_drains_writer_even_without_new_records(self, temp_log_dir, interval):
+        logger = TrainingLogger(log_dir=temp_log_dir, save_interval=interval)
+        for step in range(1, 4):
+            logger.register_step(step, step, 0.01, u=torch.ones(1))
+        logger.save_to_disk()
+
+        assert logger._writer_thread is None or not logger._writer_thread.is_alive()
+        reader = TrainingLogger(log_dir=temp_log_dir)
+        reader.load_from_disk(load_tensors=True)
+        assert [record.step_id for record in reader.step_log.buffer] == [1, 2, 3]
+
+    def test_final_save_reports_async_write_errors(self, temp_log_dir, monkeypatch):
+        def disk_full(*args, **kwargs):
+            raise OSError("disk full")
+
+        logger = TrainingLogger(log_dir=temp_log_dir, save_interval=1)
+        monkeypatch.setattr("trainer.training_logger.pickle.dump", disk_full)
+        logger.register_step(1, 1, 0.01)
+        with pytest.raises(OSError, match="disk full"):
+            logger.save_to_disk()
+
+    def test_interrupted_training_drains_queued_chunks(self, temp_log_dir, monkeypatch):
+        from transformers import Trainer
+
+        from trainer.base import FinetuneTrainer
+
+        def interrupt(trainer):
+            trainer.training_logger.register_step(1, 1, 0.01, u=torch.ones(1))
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(Trainer, "train", interrupt)
+        trainer = FinetuneTrainer.__new__(FinetuneTrainer)
+        logger = TrainingLogger(log_dir=temp_log_dir, save_interval=1)
+        trainer.training_logger = logger
+        with pytest.raises(KeyboardInterrupt):
+            trainer.train()
+        assert logger._writer_thread is None or not logger._writer_thread.is_alive()
+        assert (temp_log_dir / "step_records_chunk_1.pkl").is_file()
 
     def test_save_to_disk(self, temp_log_dir):
         """Test saving to disk"""

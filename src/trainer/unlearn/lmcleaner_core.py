@@ -22,6 +22,7 @@ import logging
 import math
 from collections import deque
 from dataclasses import dataclass
+from numbers import Real
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Callable, Any, Protocol
 import weakref
@@ -762,6 +763,21 @@ def hvp_apply(
     return hvp_acc / total_samples
 
 
+def require_public_noise_bound(delta_det: float | None) -> float:
+    """The caller must justify the bound independently of the forget request."""
+    if (
+        not isinstance(delta_det, Real)
+        or isinstance(delta_det, bool)
+        or not math.isfinite(delta_det)
+        or delta_det <= 0
+    ):
+        raise ValueError(
+            "Privacy noise requires a proven, data-independent error bound. "
+            "Supply a finite positive delta_det (trainer.method_args.delta_cert_public)."
+        )
+    return float(delta_det)
+
+
 def compute_noise_sigma(
     delta_det: float,
     epsilon: float,
@@ -1293,7 +1309,7 @@ def compute_correction(
         batch_reconstructor: 批次重建器(可选)
         epsilon: 隐私参数 ε (>0 时启用噪声注入)
         delta: 隐私参数 δ (默认 1e-5)
-        delta_det: 近似误差上界 (如果为 None, 使用 ||v||₂ 作为估计)
+        delta_det: 启用噪声时必须提供经证明、与私有数据无关的近似误差上界
         lazy_loader: 懒加载器，用于大 K 值时按需加载记录 (避免 OOM)
         initial_record: 初始步骤记录 (tz 对应的记录，用于 Phase 1)
         use_historical_params: 是否在历史参数 θ[s] 处计算 HVP (默认 True)
@@ -1303,6 +1319,15 @@ def compute_correction(
     Returns:
         (v, audit_record): 校正向量和审计记录
     """
+    valid_noise_modes = {"subspace", "isotropic", "none"}
+    if noise_mode not in valid_noise_modes:
+        raise ValueError(
+            f"Unknown noise_mode: {noise_mode!r}. Must be one of {valid_noise_modes}"
+        )
+    inject_noise = epsilon > 0 and noise_mode != "none"
+    if inject_noise:
+        delta_det = require_public_noise_bound(delta_det)
+
     # 确定是否使用 lazy loading 模式
     use_lazy_loading = lazy_loader is not None
 
@@ -1575,23 +1600,7 @@ def compute_correction(
     _actual_noise_mode = "none"
     _actual_proj_rank = 0
 
-    _valid_noise_modes = {"subspace", "isotropic", "none"}
-    if noise_mode not in _valid_noise_modes:
-        raise ValueError(f"Unknown noise_mode: {noise_mode!r}. Must be one of {_valid_noise_modes}")
-
-    if epsilon > 0 and noise_mode != "none":
-        # Determine sensitivity bound Δ̄_cert(K) — MUST be public, data-independent
-        if delta_det is None or delta_det <= 0:
-            # Paper requires a public bound. Using v_norm is NOT paper-faithful
-            # because it depends on the private forget request.
-            # Fallback: use v_norm with a loud warning.
-            logger.warning(
-                "delta_cert (public sensitivity bound) not provided! "
-                "Falling back to v_norm as estimate. This is NOT paper-faithful — "
-                "set delta_det = eta_max * grad_clip_C or max ||u[t]|| from training logs."
-            )
-            delta_det = v_norm_before_noise
-
+    if inject_noise:
         if noise_mode == "subspace" and projector_rank > 0:
             # Paper Eq. 14-15: subspace-aware noise
             _sigma_par, _sigma_perp = compute_subspace_noise_params(
@@ -1652,7 +1661,7 @@ def compute_correction(
         sigma_perp=_sigma_perp,
         beta=beta,
         projector_rank=_actual_proj_rank,
-        delta_cert=delta_det if delta_det is not None else 0.0,
+        delta_cert=delta_det if _noise_injected else 0.0,
         correction_norm=v_norm_before_noise,
         noise_norm=_noise_norm,
         used_historical_params=_do_historical,

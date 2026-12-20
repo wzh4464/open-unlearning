@@ -486,19 +486,40 @@ class TestCheckpointTiming:
 class TestRetainSetDetection:
     """Test retain set requirement detection"""
 
-    def test_npo_requires_retain_set(self):
-        """Test that NPO-based methods are detected as requiring retain set"""
-        retain_set_methods = ['GradDiff', 'NPO', 'DPO', 'SimNPO', 'RMU', 'UNDIAL']
-        trainer_name = "MockNPOTrainer"
+    @pytest.mark.parametrize(
+        ("handler", "requires_retain"),
+        [("NPO", True), ("GradDiff", True), ("WGA", True), ("GradAscent", False)],
+    )
+    def test_saved_metrics_follow_method(self, tmp_path, simple_model, handler, requires_retain):
+        """Exercise the HF callback path, which does not pass a trainer kwarg."""
+        import json
 
-        assert any(method in trainer_name for method in retain_set_methods)
+        from omegaconf import OmegaConf
 
-    def test_grad_ascent_no_retain_set(self):
-        """Test that GradAscent is detected as not requiring retain set"""
-        retain_set_methods = ['GradDiff', 'NPO', 'DPO', 'SimNPO', 'RMU', 'UNDIAL']
-        trainer_name = "MockGradAscentTrainer"
+        from data.unlearn import ForgetRetainDataset
+        from trainer import load_trainer
 
-        assert not any(method in trainer_name for method in retain_set_methods)
+        config = OmegaConf.create({
+            "handler": handler,
+            "args": {
+                "output_dir": str(tmp_path),
+                "use_cpu": True,
+                "report_to": "none",
+                "efficiency_tracking": {"enabled": True},
+            },
+        })
+        trainer, args = load_trainer(
+            config,
+            model=simple_model,
+            train_dataset=ForgetRetainDataset(forget=[1], retain=[2, 3]),
+        )
+        trainer.callback_handler.on_train_begin(args, trainer.state, trainer.control)
+        trainer.callback_handler.on_train_end(args, trainer.state, trainer.control)
+
+        metrics = json.loads((tmp_path / "efficiency_metrics.json").read_text())
+        assert metrics["requires_retain_set"] is requires_retain
+        assert metrics["forget_samples_count"] == 1
+        assert metrics["retain_samples_count"] == 2
 
 
 class TestCompareScript:

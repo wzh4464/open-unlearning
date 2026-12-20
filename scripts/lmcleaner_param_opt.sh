@@ -2,6 +2,7 @@
 # LMCleaner Parameter Optimization Experiments
 # Run 4 experiments in parallel on 4 GPUs
 set -e
+: "${DELTA_CERT:?Set DELTA_CERT to a proven public error bound for privacy noise}"
 
 PYTHON_CMD="python"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:64
@@ -76,6 +77,7 @@ run_epsilon_exp() {
         trainer.method_args.max_step=1250 \
         trainer.method_args.hessian_mode=GGN \
         ++trainer.method_args.epsilon="${EPSILON}" \
+        trainer.method_args.delta_cert_public="${DELTA_CERT}" \
         trainer.args.per_device_train_batch_size=2 \
         trainer.args.gradient_accumulation_steps=8 \
         trainer.args.gradient_checkpointing=true \
@@ -172,6 +174,7 @@ run_combined_exp() {
         trainer.method_args.hessian_mode=GGN \
         trainer.method_args.damping="${DAMPING}" \
         ++trainer.method_args.epsilon="${EPSILON}" \
+        trainer.method_args.delta_cert_public="${DELTA_CERT}" \
         trainer.args.per_device_train_batch_size=2 \
         trainer.args.gradient_accumulation_steps=8 \
         trainer.args.gradient_checkpointing=true \

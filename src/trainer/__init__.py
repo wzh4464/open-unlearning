@@ -1,3 +1,5 @@
+import weakref
+
 import torch
 from typing import Dict, Any
 from omegaconf import DictConfig
@@ -145,6 +147,7 @@ def load_trainer(
     callbacks = [CudaCacheCallback(interval=10)]
 
     # Initialize EfficiencyTracker if configured
+    efficiency_tracker = None
     efficiency_cfg = trainer_cfg.args.get("efficiency_tracking", None)
     if efficiency_cfg and efficiency_cfg.get("enabled", False):
         # Only initialize on main process to avoid multi-rank file writes
@@ -159,7 +162,8 @@ def load_trainer(
 
         if is_main_process:
             logger.info("Initializing EfficiencyTracker on main process...")
-            callbacks.append(EfficiencyTracker(output_dir=trainer_args.output_dir))
+            efficiency_tracker = EfficiencyTracker(output_dir=trainer_args.output_dir)
+            callbacks.append(efficiency_tracker)
             logger.info(
                 f"EfficiencyTracker enabled, metrics will be saved to {trainer_args.output_dir}"
             )
@@ -228,6 +232,9 @@ def load_trainer(
         callbacks=callbacks,
         **method_args,
     )
+    if efficiency_tracker is not None:
+        # HF passes the model to callbacks but omits the owning trainer.
+        efficiency_tracker.trainer = weakref.proxy(trainer)
     logger.info(
         f"{trainer_handler_name} Trainer loaded, output_dir: {trainer_args.output_dir}"
     )

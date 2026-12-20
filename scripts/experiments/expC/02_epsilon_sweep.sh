@@ -24,6 +24,7 @@ for EPS in "${EPSILON_VALUES[@]}"; do
     echo ""
     echo "====== ε=${EPS} ======"
 
+    : "${DELTA_CERT:?Set DELTA_CERT to a proven public error bound for privacy noise}"
     $PYTHON_CMD src/train.py --config-name=unlearn.yaml \
         experiment=unlearn/tofu/default \
         trainer=LMCleanerBatch \
@@ -44,7 +45,7 @@ for EPS in "${EPSILON_VALUES[@]}"; do
         trainer.method_args.beta=${BETA} \
         trainer.method_args.projector_rank=${PROJ_RANK} \
         trainer.method_args.projector_seed=${PROJ_SEED} \
-        trainer.method_args.delta_cert_public=${DELTA_CERT} \
+        trainer.method_args.delta_cert_public="${DELTA_CERT}" \
         trainer.method_args.use_historical_params=false \
         trainer.args.num_train_epochs=0 \
         trainer.args.seed=${SEED} \

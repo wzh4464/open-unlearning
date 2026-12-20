@@ -36,6 +36,11 @@ method_args:
   # 是否在初始化时立即应用遗忘
   apply_immediately: false
 
+  # 启用噪声时必须提供经证明、与私有数据无关的有限正误差上界
+  epsilon: 0.0
+  delta: 1e-5
+  delta_cert_public: null
+
   # 审计日志输出目录 (可选)
   audit_dir: ${paths.output_dir}/audit
 

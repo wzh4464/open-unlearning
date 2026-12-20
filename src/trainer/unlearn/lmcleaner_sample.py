@@ -41,6 +41,7 @@ from .lmcleaner_core import (
     apply_correction,
     compute_noise_sigma,
     inject_privacy_noise,
+    require_public_noise_bound,
 )
 from ..training_logger import TrainingLogger, BatchReconstructor
 
@@ -85,9 +86,12 @@ class LMCleanerSampleLevel(UnlearnTrainer):
         # Phase 4: 隐私噪声参数
         epsilon: float = 0.0,  # 默认不注入噪声
         delta: float = 1e-5,
+        delta_cert_public: float | None = None,
         *args,
         **kwargs,
     ):
+        if epsilon > 0:
+            delta_cert_public = require_public_noise_bound(delta_cert_public)
         super().__init__(*args, **kwargs)
 
         self.training_log_dir = Path(training_log_dir)
@@ -100,6 +104,7 @@ class LMCleanerSampleLevel(UnlearnTrainer):
         # Phase 4: 隐私参数
         self.epsilon = epsilon
         self.delta = delta
+        self.delta_cert_public = delta_cert_public
 
         # HVP配置
         self.hvp_config = HVPConfig(
@@ -254,13 +259,14 @@ class LMCleanerSampleLevel(UnlearnTrainer):
 
         # Phase 4: 隐私噪声注入 (论文 Algorithm 1)
         noise_sigma = 0.0
+        noise_norm = 0.0
         noise_injected = False
 
         if self.epsilon > 0:
-            # 使用 v_norm 作为 delta_det 的保守估计
-            delta_det = v_norm_before_noise
-            noise_sigma = compute_noise_sigma(delta_det, self.epsilon, self.delta)
-            v, _ = inject_privacy_noise(v, noise_sigma)
+            noise_sigma = compute_noise_sigma(
+                self.delta_cert_public, self.epsilon, self.delta
+            )
+            v, noise_norm = inject_privacy_noise(v, noise_sigma)
             noise_injected = True
             logger.debug(
                 f"  Phase 4: Injected privacy noise σ={noise_sigma:.6f} "
@@ -278,6 +284,10 @@ class LMCleanerSampleLevel(UnlearnTrainer):
             damping=self.damping,
             noise_sigma=noise_sigma,
             noise_injected=noise_injected,
+            noise_mode="isotropic" if noise_injected else "none",
+            delta_cert=self.delta_cert_public if noise_injected else 0.0,
+            noise_norm=noise_norm,
+            correction_norm=v_norm_before_noise,
             epsilon=self.epsilon if noise_injected else 0.0,
             delta=self.delta if noise_injected else 0.0,
         )

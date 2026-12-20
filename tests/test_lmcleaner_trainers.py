@@ -210,6 +210,21 @@ class TestLMCleanerBatchLevel:
 class TestLMCleanerSampleLevel:
     """Test LMCleanerSampleLevel trainer"""
 
+    def test_noise_uses_supplied_public_bound(self, simple_model, sample_training_log_dir):
+        from trainer.unlearn.lmcleaner_core import compute_noise_sigma
+        from trainer.unlearn.lmcleaner_sample import LMCleanerSampleLevel
+
+        trainer = LMCleanerSampleLevel(
+            training_log_dir=str(sample_training_log_dir),
+            model=simple_model,
+            K=0,
+            epsilon=1.0,
+            delta_cert_public=2.5,
+        )
+        _, audit = trainer._compute_sample_correction(1, 2)
+        assert audit.delta_cert == 2.5
+        assert audit.noise_sigma == pytest.approx(compute_noise_sigma(2.5, 1.0, 1e-5))
+
     def test_initialization(self, simple_model, sample_training_log_dir, mock_dataset, mock_data_collator):
         """Test basic initialization"""
         from trainer.unlearn.lmcleaner_sample import LMCleanerSampleLevel
@@ -288,6 +303,15 @@ class TestLMCleanerSampleLevel:
 
 class TestErrorHandling:
     """Test error handling in LMCleaner trainers"""
+
+    @pytest.mark.parametrize("method", ["LMCleanerBatchLevel", "LMCleanerSampleLevel"])
+    def test_noise_requires_bound_before_per_step_error_handling(self, simple_model, tmp_path, method):
+        from trainer import TRAINER_REGISTRY
+
+        with pytest.raises(ValueError, match="delta_cert_public"):
+            TRAINER_REGISTRY[method](
+                training_log_dir=str(tmp_path), model=simple_model, epsilon=1.0
+            )
 
     def test_missing_training_log_dir(self, simple_model, mock_dataset, mock_data_collator):
         """Test initialization with nonexistent training log directory"""

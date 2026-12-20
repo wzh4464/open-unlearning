@@ -11,6 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 cd "${PROJECT_ROOT}"
 source "${SCRIPT_DIR}/config.sh"
+: "${DELTA_CERT:?Set DELTA_CERT to a proven public error bound for privacy noise}"
 
 echo "=============================================="
 echo "Experiment C: 1B model, forget01, K=${K}"
@@ -171,6 +172,7 @@ run_lmc() {
         trainer.method_args.use_historical_params=false \
         trainer.method_args.epsilon=${EPSILON} \
         trainer.method_args.delta=${DEFAULT_DELTA} \
+        trainer.method_args.delta_cert_public="${DELTA_CERT}" \
         ++trainer.method_args.noise_mode="${NOISE_MODE}" \
         ++trainer.method_args.skip_correction=${SKIP_CORR} \
         trainer.args.per_device_train_batch_size=${PER_DEVICE_BATCH_SIZE} \

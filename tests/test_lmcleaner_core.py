@@ -409,19 +409,21 @@ class TestPrivacyNoise:
         v = torch.zeros(100)
         sigma = 1.0
 
-        v_noisy = inject_privacy_noise(v, sigma)
+        v_noisy, noise_norm = inject_privacy_noise(v, sigma)
 
         # With zero input, output should be approximately N(0, σ²)
         assert v_noisy.shape == v.shape
+        assert noise_norm == pytest.approx(v_noisy.norm().item())
         # Check that noise was actually added
         assert not torch.allclose(v_noisy, v)
 
     def test_inject_privacy_noise_zero_sigma(self):
         """Test that zero sigma returns unchanged vector"""
         v = torch.randn(100)
-        v_noisy = inject_privacy_noise(v, 0.0)
+        v_noisy, noise_norm = inject_privacy_noise(v, 0.0)
 
         assert torch.allclose(v_noisy, v)
+        assert noise_norm == 0
 
     def test_inject_privacy_noise_reproducibility(self):
         """Test reproducibility with generator"""
@@ -431,17 +433,18 @@ class TestPrivacyNoise:
         gen1 = torch.Generator().manual_seed(42)
         gen2 = torch.Generator().manual_seed(42)
 
-        v_noisy1 = inject_privacy_noise(v, sigma, generator=gen1)
-        v_noisy2 = inject_privacy_noise(v, sigma, generator=gen2)
+        v_noisy1, norm1 = inject_privacy_noise(v, sigma, generator=gen1)
+        v_noisy2, norm2 = inject_privacy_noise(v, sigma, generator=gen2)
 
         assert torch.allclose(v_noisy1, v_noisy2)
+        assert norm1 == norm2
 
     def test_inject_privacy_noise_statistics(self):
         """Test that noise has approximately correct statistics"""
         v = torch.zeros(10000)
         sigma = 2.0
 
-        v_noisy = inject_privacy_noise(v, sigma)
+        v_noisy, _ = inject_privacy_noise(v, sigma)
 
         # Mean should be close to 0
         assert abs(v_noisy.mean().item()) < 0.1
@@ -749,6 +752,25 @@ class TestCorrectionComputation:
         assert audit.K_used == 0
         assert audit.hvp_calls == 0
 
+    @pytest.mark.parametrize("noise_mode", ["isotropic", "subspace"])
+    @pytest.mark.parametrize("bound", [None, 0.0, -1.0, float("inf"), float("nan")])
+    def test_noise_rejects_missing_or_invalid_bound(
+        self, simple_model, hvp_config, noise_mode, bound
+    ):
+        with pytest.raises(ValueError, match="delta_det"):
+            compute_correction(
+                tz=1,
+                tau=2,
+                K=0,
+                step_log=None,
+                initial_record=StepRecord(1, 0.01, "forget", u=torch.ones(2)),
+                cfg=hvp_config,
+                model=simple_model,
+                epsilon=1.0,
+                noise_mode=noise_mode,
+                delta_det=bound,
+            )
+
     def test_compute_correction_with_privacy_noise(self, simple_model, hvp_config):
         """Test correction computation with Phase 4 privacy noise"""
         step_log = StepLog(max_size=100)
@@ -772,13 +794,15 @@ class TestCorrectionComputation:
             cfg=hvp_config,
             model=simple_model,
             epsilon=1.0,
-            delta=1e-5
+            delta=1e-5,
+            delta_det=2.5,
         )
 
         # Check that noise was injected
         assert audit.noise_injected is True
         assert audit.epsilon == 1.0
         assert audit.delta == 1e-5
+        assert audit.delta_cert == 2.5
         assert audit.noise_sigma > 0
 
         # v should NOT equal -u_tz due to noise
