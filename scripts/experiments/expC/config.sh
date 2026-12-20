@@ -31,8 +31,8 @@ K=10
 HESSIAN_MODE="fisher"
 DAMPING="1e-4"
 
-# Paper-faithful noise params
-DELTA_CERT=0.03  # Public bound: max ||u[t]|| = 0.0275 for B=16, rounded up
+# For noise runs, export DELTA_CERT with a proven, data-independent error bound.
+DELTA_CERT=${DELTA_CERT:-}
 BETA=0.1         # Concentration factor
 PROJ_RANK=10     # Π_k rank (k=10 → ~49GB RAM for 1.24B params)
 PROJ_SEED=42     # Public randomness seed

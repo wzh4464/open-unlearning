@@ -18,13 +18,14 @@ TrainingLogger: 训练过程日志记录模块
 
 支持epoch感知的检查点保存:
 - steps_per_epoch: 每个epoch的步数
-- checkpoints_per_epoch: 每个epoch保存的中间检查点数量
+- checkpoints_per_epoch: 每个epoch保存的日志检查点数量（含最后一步）
 - save_at_epoch_end: 是否在epoch结束时保存模型参数
 """
 
 import gc
 import json
 import logging
+import math
 import pickle
 import threading
 from pathlib import Path
@@ -38,6 +39,16 @@ import torch.nn as nn
 from .unlearn.lmcleaner_core import StepLog, StepRecord, clone_parameters
 
 logger = logging.getLogger(__name__)
+
+
+def _record_chunks(log_dir: Path):
+    """Order unpadded chunk names by their last step, ignoring unrelated files."""
+    chunks = []
+    for path in log_dir.glob("step_records_chunk_*.pkl"):
+        suffix = path.stem.removeprefix("step_records_chunk_")
+        if suffix.isdecimal():
+            chunks.append((int(suffix), path))
+    return sorted(chunks)
 
 
 class LazyRecordLoader:
@@ -116,17 +127,13 @@ class LazyRecordLoader:
                 logger.info(f"Built index from {len(self._chunk_index)} step_meta files (new format)")
         if not self._chunk_index:
             # Fall back to old format
-            chunk_files = sorted(self.log_dir.glob("step_records_chunk_*.pkl"))
+            chunk_files = _record_chunks(self.log_dir)
             if not chunk_files:
                 logger.warning("No step_meta or chunk files found")
                 return
             logger.info(f"Building chunk index from {len(chunk_files)} file names...")
-            pattern = re.compile(r"step_records_chunk_(\d+)\.pkl")
-            for chunk_file in chunk_files:
-                match = pattern.match(chunk_file.name)
-                if match:
-                    step_id = int(match.group(1))
-                    self._chunk_index[chunk_file.name] = (step_id, step_id)
+            for step_id, chunk_file in chunk_files:
+                self._chunk_index[chunk_file.name] = (step_id, step_id)
 
         # 保存索引缓存
         with open(index_cache, "w") as f:
@@ -327,7 +334,7 @@ class TrainingLogger:
         compute_diag_h: 是否计算并保存对角Hessian近似
         batch_size_at_training: 训练时的批次大小(用于重建批次)
         steps_per_epoch: 每个epoch的步数(用于epoch感知保存)
-        checkpoints_per_epoch: 每个epoch保存的中间检查点数量(不包括epoch结束时的检查点)
+        checkpoints_per_epoch: 每个epoch保存的日志检查点数量（含最后一步，不含额外的模型检查点）
         save_at_epoch_end: 是否在epoch结束时保存模型参数检查点
         sync_mode: 同步模式,每步保存并清理内存(用于内存受限环境)
     """
@@ -382,18 +389,10 @@ class TrainingLogger:
         self.checkpoints_per_epoch = checkpoints_per_epoch
         self.save_at_epoch_end = save_at_epoch_end
 
-        # Calculate save_interval based on epoch-aware parameters
-        if steps_per_epoch is not None and checkpoints_per_epoch > 0:
-            # Ensure equal spacing of checkpoints within each epoch
-            self.save_interval = steps_per_epoch // checkpoints_per_epoch
-            if self.save_interval == 0:
-                self.save_interval = 1
-            logger.info(
-                f"Epoch-aware saving: {checkpoints_per_epoch} checkpoints per epoch, "
-                f"save_interval={self.save_interval} (steps_per_epoch={steps_per_epoch})"
-            )
-        else:
-            self.save_interval = save_interval
+        # Size the pruning buffer for the longest gap between checkpoints.
+        self.save_interval = save_interval
+        if steps_per_epoch and checkpoints_per_epoch > 0:
+            self.save_interval = math.ceil(steps_per_epoch / checkpoints_per_epoch)
 
         # Epoch tracking
         self.current_epoch = 0
@@ -426,7 +425,8 @@ class TrainingLogger:
         # 异步写入
         self._write_queue: Queue = Queue()
         self._writer_thread: Optional[threading.Thread] = None
-        self._stop_writer = threading.Event()
+        self._writer_stopping = False
+        self._writer_error: Exception | None = None
         self._sync_mode = sync_mode
         # Sync mode: disable async write, save every step
         if sync_mode:
@@ -445,23 +445,27 @@ class TrainingLogger:
 
     def _writer_loop(self):
         """后台写入线程的主循环"""
-        while not self._stop_writer.is_set():
+        while True:
+            task = self._write_queue.get()
             try:
-                task = self._write_queue.get(timeout=0.5)
                 if task is None:  # 停止信号
-                    break
+                    return
                 file_path, data = task
                 with open(file_path, "wb") as f:
                     pickle.dump(data, f)
-                self._write_queue.task_done()
                 logger.debug(f"Async write completed: {file_path}")
-            except Exception:
-                continue  # 超时或其他错误，继续检查停止标志
+            except Exception as error:
+                # Drain remaining writes and surface the first error to the caller.
+                if self._writer_error is None:
+                    self._writer_error = error
+            finally:
+                self._write_queue.task_done()
 
     def start_async_writer(self):
         """启动后台写入线程"""
+        if self._writer_stopping:
+            self.stop_async_writer()
         if self._writer_thread is None or not self._writer_thread.is_alive():
-            self._stop_writer.clear()
             self._writer_thread = threading.Thread(
                 target=self._writer_loop, daemon=True
             )
@@ -469,13 +473,34 @@ class TrainingLogger:
             logger.debug("Async writer thread started")
 
     def stop_async_writer(self, wait: bool = True):
-        """停止后台写入线程"""
-        self._stop_writer.set()
-        if self._writer_thread is not None and self._writer_thread.is_alive():
-            self._write_queue.put(None)  # 发送停止信号
-            if wait:
-                self._writer_thread.join(timeout=30)
-            logger.debug("Async writer thread stopped")
+        """Stop after all earlier FIFO entries have been written."""
+        if self._writer_thread is None:
+            return
+        if not self._writer_stopping:
+            self._writer_stopping = True
+            self._write_queue.put(None)
+        if wait:
+            self._writer_thread.join()
+            self._writer_thread = None
+            self._writer_stopping = False
+            if self._writer_error is not None:
+                error, self._writer_error = self._writer_error, None
+                raise error
+
+    def _should_save_step(self, step_id: int) -> bool:
+        if (
+            not self._sync_mode
+            and self.steps_per_epoch
+            and self.checkpoints_per_epoch > 0
+        ):
+            # Save at ceil(i * steps / count), including the last step of each epoch.
+            steps = self.steps_per_epoch
+            count = min(steps, self.checkpoints_per_epoch)
+            return (
+                step_id > 0
+                and step_id * count // steps > (step_id - 1) * count // steps
+            )
+        return self.save_interval > 0 and step_id % self.save_interval == 0
 
     def _prune_old_entries(self):
         """
@@ -658,7 +683,7 @@ class TrainingLogger:
             self._save_sparse_checkpoint(step_id, model)
 
         # 定期保存到磁盘
-        if self.save_interval > 0 and step_id % self.save_interval == 0:
+        if self._should_save_step(step_id):
             self.save_to_disk(step_id)
 
         logger.debug(f"Registered step {step_id}, batch_id={batch_id}, eta={eta}")
@@ -790,12 +815,7 @@ class TrainingLogger:
                 checkpoints_by_epoch[epoch] = []
 
             # Check if this step is a checkpoint
-            is_intermediate = (
-                self.save_interval > 0 and step_id % self.save_interval == 0
-            )
-            is_epoch_end = step_id in self.epoch_end_steps
-
-            if is_intermediate or is_epoch_end:
+            if self._should_save_step(step_id) or step_id in self.epoch_end_steps:
                 checkpoints_by_epoch[epoch].append(step_id)
 
         return checkpoints_by_epoch
@@ -805,9 +825,11 @@ class TrainingLogger:
         保存日志到磁盘（增量保存 + 异步写入）
 
         Args:
-            step_id: 当前步骤ID(用于文件名)
+            step_id: 当前步骤ID。省略时为最终保存，等待后台写入并同步保存尾部记录。
         """
-        if step_id is None:
+        final_save = step_id is None
+        if final_save:
+            self.stop_async_writer()
             step_id = self.current_step
 
         # 保存元信息（包含增量保存标记）
@@ -909,7 +931,7 @@ class TrainingLogger:
         chunk_file = self.log_dir / f"step_records_chunk_{step_id}.pkl"
 
         # 异步写入或同步写入
-        if self._async_write:
+        if self._async_write and not final_save:
             self.start_async_writer()
             self._write_queue.put((chunk_file, serializable_records))
             logger.info(
@@ -1072,10 +1094,10 @@ class TrainingLogger:
 
         if is_incremental:
             # 增量保存格式: 加载所有 chunk 文件
-            chunk_files = sorted(self.log_dir.glob("step_records_chunk_*.pkl"))
+            chunk_files = _record_chunks(self.log_dir)
             if chunk_files:
                 loaded_count = 0
-                for chunk_file in chunk_files:
+                for _, chunk_file in chunk_files:
                     try:
                         with open(chunk_file, "rb") as f:
                             chunk_records = pickle.load(f)

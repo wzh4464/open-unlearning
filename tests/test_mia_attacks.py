@@ -121,8 +121,9 @@ class TestMinKPlusPlusAttack:
 
         seq_len = 10
         vocab_size = 100
-        vocab_log_probs = torch.randn(seq_len, vocab_size, dtype=torch.float16)
-        vocab_log_probs = torch.log_softmax(vocab_log_probs, dim=-1)
+        # Some CPU builds only support log_softmax on float32 inputs.
+        logits = torch.randn(seq_len, vocab_size, dtype=torch.float32)
+        vocab_log_probs = torch.log_softmax(logits, dim=-1).to(torch.float16)
         token_log_probs = torch.randn(seq_len, dtype=torch.float16)
 
         sample_stats = {

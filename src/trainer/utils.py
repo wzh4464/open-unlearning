@@ -263,6 +263,7 @@ class EfficiencyTracker(TrainerCallback):
         ]
         self.gpu_sampling_interval = gpu_sampling_interval
         self.storage_check_interval = storage_check_interval
+        self.trainer = None
 
         # Time tracking
         self.start_time = None
@@ -414,7 +415,7 @@ class EfficiencyTracker(TrainerCallback):
                 pass
 
         # Get sample counts
-        trainer = kwargs.get("trainer")
+        trainer = kwargs.get("trainer", self.trainer)
         self.forget_samples, self.retain_samples = self._get_sample_counts(trainer)
 
     def on_step_end(self, args, state, control, **kwargs):
@@ -508,16 +509,8 @@ class EfficiencyTracker(TrainerCallback):
         # Estimate FLOPs
         flops = self._estimate_flops(model, num_tokens)
 
-        # Determine if method requires retain set (check trainer type)
-        requires_retain_set = False
-        trainer = kwargs.get("trainer")
-        if trainer is not None:
-            trainer_name = trainer.__class__.__name__
-            # Methods that use retain set for regularization
-            retain_set_methods = ["GradDiff", "NPO", "DPO", "SimNPO", "RMU", "UNDIAL"]
-            requires_retain_set = any(
-                method in trainer_name for method in retain_set_methods
-            )
+        trainer = kwargs.get("trainer", self.trainer)
+        requires_retain_set = getattr(trainer, "requires_retain_set", False)
 
         # Compute latency statistics
         latency_mean = 0.0
@@ -563,7 +556,6 @@ class EfficiencyTracker(TrainerCallback):
         )
 
         # Populate LMCleaner-specific metrics from audit records
-        trainer = kwargs.get("trainer")
         if trainer is not None:
             self._populate_lmcleaner_metrics(metrics, trainer)
 

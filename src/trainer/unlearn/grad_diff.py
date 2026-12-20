@@ -4,6 +4,9 @@ from trainer.unlearn.base import UnlearnTrainer
 
 
 class GradDiff(UnlearnTrainer):
+    # All GradDiff variants use a retain batch in their loss.
+    requires_retain_set = True
+
     def __init__(self, gamma=1.0, alpha=1.0, retain_loss_type="NLL", *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.gamma = gamma

@@ -47,6 +47,10 @@ run_lmcleaner() {
         return
     fi
 
+    if [ "$NOISE_MODE" != "none" ]; then
+        : "${DELTA_CERT:?Set DELTA_CERT to a proven public error bound for privacy noise}"
+    fi
+
     $PYTHON_CMD src/train.py --config-name=unlearn.yaml \
         experiment=unlearn/tofu/default \
         trainer=LMCleanerBatch \
@@ -67,7 +71,7 @@ run_lmcleaner() {
         trainer.method_args.beta=${BETA} \
         trainer.method_args.projector_rank=${PROJ_RANK} \
         trainer.method_args.projector_seed=${PROJ_SEED} \
-        trainer.method_args.delta_cert_public=${DELTA_CERT} \
+        trainer.method_args.delta_cert_public="${DELTA_CERT:-null}" \
         trainer.method_args.skip_correction=${SKIP_CORR} \
         trainer.method_args.use_historical_params=false \
         trainer.args.num_train_epochs=0 \

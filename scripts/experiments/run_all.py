@@ -22,7 +22,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
 from enum import Enum
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import threading
 import json
 
@@ -103,13 +103,13 @@ class GPUScheduler:
             self.available_gpus.add(gpu_id)
 
     def can_run(self, task: Task) -> bool:
-        """Check if all dependencies are completed (or skipped)."""
+        """Check if all scheduled dependencies completed successfully."""
         with self.task_lock:
             for dep_name in task.depends_on:
                 if dep_name not in self.tasks:
                     continue
                 dep_task = self.tasks[dep_name]
-                if dep_task.status not in [TaskStatus.COMPLETED, TaskStatus.SKIPPED]:
+                if dep_task.status != TaskStatus.COMPLETED:
                     return False
             return True
 
@@ -120,7 +120,7 @@ class GPUScheduler:
                 if dep_name not in self.tasks:
                     continue
                 dep_task = self.tasks[dep_name]
-                if dep_task.status == TaskStatus.FAILED:
+                if dep_task.status in (TaskStatus.FAILED, TaskStatus.SKIPPED):
                     return True
             return False
 
@@ -172,60 +172,53 @@ class GPUScheduler:
             print(f"  {name} -> depends on: [{deps}]")
         print()
 
-        completed_count = 0
-        total_tasks = len(self.tasks)
+        pending = [t for t in self.tasks.values() if t.status == TaskStatus.PENDING]
 
         with ThreadPoolExecutor(max_workers=len(self.gpus)) as executor:
             futures = {}
 
-            while completed_count < total_tasks:
-                # Mark tasks with failed dependencies as skipped
-                for name, task in self.tasks.items():
-                    with self.task_lock:
-                        if task.status == TaskStatus.PENDING and self.has_failed_dependency(task):
-                            task.status = TaskStatus.SKIPPED
-                            print(f"[SKIPPED] {task.name}: dependency failed")
-                            completed_count += 1
+            while pending or futures:
+                waiting = []
+                for task in pending:
+                    if self.has_failed_dependency(task):
+                        task.status = TaskStatus.SKIPPED
+                        print(f"[SKIPPED] {task.name}: dependency failed")
+                        continue
+                    gpu_id = self.acquire_gpu() if self.can_run(task) else None
+                    if gpu_id is None:
+                        waiting.append(task)
+                        continue
+                    future = executor.submit(self.run_task, task, gpu_id)
+                    futures[future] = (task, gpu_id)
+                pending = waiting
 
-                # Find tasks that can run
-                for name, task in self.tasks.items():
-                    with self.task_lock:
-                        if task.status == TaskStatus.PENDING and self.can_run(task):
-                            gpu_id = self.acquire_gpu()
-                            if gpu_id is not None:
-                                future = executor.submit(self.run_task, task, gpu_id)
-                                futures[future] = (task, gpu_id)
+                if not futures:
+                    # No running task can unblock the remaining dependencies.
+                    for task in pending:
+                        task.status = TaskStatus.SKIPPED
+                        print(f"[SKIPPED] {task.name}: unresolved dependencies")
+                    break
 
-                # Check for completed tasks
-                if futures:
-                    done_futures = []
-                    for future in list(futures.keys()):
-                        if future.done():
-                            task, gpu_id = futures[future]
-                            try:
-                                return_code = future.result()
-                                with self.task_lock:
-                                    task.return_code = return_code
-                                    if return_code == 0:
-                                        task.status = TaskStatus.COMPLETED
-                                        print(f"[GPU {gpu_id}] Completed: {task.name}")
-                                    else:
-                                        task.status = TaskStatus.FAILED
-                                        print(f"[GPU {gpu_id}] FAILED: {task.name} (exit code: {return_code})")
-                                        print(f"  See log: {task.log_file}")
-                            except Exception as e:
-                                with self.task_lock:
-                                    task.status = TaskStatus.FAILED
-                                print(f"[GPU {gpu_id}] ERROR: {task.name}: {e}")
-
-                            self.release_gpu(gpu_id)
-                            completed_count += 1
-                            done_futures.append(future)
-
-                    for f in done_futures:
-                        del futures[f]
-
-                time.sleep(0.5)
+                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in done:
+                    task, gpu_id = futures.pop(future)
+                    try:
+                        task.return_code = future.result()
+                        if task.return_code == 0:
+                            task.status = TaskStatus.COMPLETED
+                            print(f"[GPU {gpu_id}] Completed: {task.name}")
+                        else:
+                            task.status = TaskStatus.FAILED
+                            print(
+                                f"[GPU {gpu_id}] FAILED: {task.name} "
+                                f"(exit code: {task.return_code})"
+                            )
+                            print(f"  See log: {task.log_file}")
+                    except Exception as e:
+                        task.status = TaskStatus.FAILED
+                        print(f"[GPU {gpu_id}] ERROR: {task.name}: {e}")
+                    finally:
+                        self.release_gpu(gpu_id)
 
         # Print summary
         print()
@@ -264,7 +257,7 @@ class GPUScheduler:
             json.dump(results, f, indent=2)
         print(f"\nResults saved to: {results_file}")
 
-        return len(failed) == 0
+        return not failed and not skipped
 
 
 def parse_int_list(value: str, name: str) -> list[int]:

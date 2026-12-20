@@ -293,7 +293,12 @@ class FinetuneTrainer(Trainer):
 
     def train(self, *args, **kwargs):
         """Override train to save logger at the end"""
-        result = super().train(*args, **kwargs)
+        try:
+            result = super().train(*args, **kwargs)
+        finally:
+            # Also drain pending chunks on an interrupted training run.
+            if self.training_logger is not None:
+                self.training_logger.stop_async_writer()
 
         # Save training logger at the end of training
         if self.training_logger is not None:

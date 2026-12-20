@@ -42,6 +42,7 @@ from .lmcleaner_core import (
     HistoricalParamProvider,
     compute_correction,
     apply_correction,
+    require_public_noise_bound,
 )
 from ..training_logger import TrainingLogger, BatchReconstructor, LazyRecordLoader
 
@@ -93,10 +94,8 @@ class LMCleanerBatchLevel(UnlearnTrainer):
         beta: float = 0.1,  # concentration factor β ∈ (0,1]
         projector_rank: int = 100,  # k for Π_k
         projector_seed: int = 42,  # seed for public random projector
-        # Public sensitivity bound Δ̄_cert(K) — MUST be data-independent.
-        # Set to eta_max * grad_clip_C (for SGD) or max ||u[t]|| from training logs.
-        # 0 = fallback to per-step v_norm estimate (NOT paper-faithful).
-        delta_cert_public: float = 0.0,
+        # Explicit public bound on the deterministic approximation error.
+        delta_cert_public: float | None = None,
         # Noise-Only mode: skip deterministic correction, only inject noise
         skip_correction: bool = False,
         # ! 历史参数重建: 在 θ[s] 处计算 HVP (论文 Algorithm 1)
@@ -108,6 +107,9 @@ class LMCleanerBatchLevel(UnlearnTrainer):
         *args,
         **kwargs,
     ):
+        # Reject invalid configurations outside the per-step exception handler.
+        if epsilon > 0 and noise_mode != "none":
+            delta_cert_public = require_public_noise_bound(delta_cert_public)
         super().__init__(*args, **kwargs)
 
         # 保存原始finetune数据集参数 (用于批次重建)
@@ -447,7 +449,7 @@ class LMCleanerBatchLevel(UnlearnTrainer):
                     batch_reconstructor=self.batch_reconstructor,
                     epsilon=self.epsilon,
                     delta=self.delta,
-                    delta_det=self.delta_cert_public if self.delta_cert_public > 0 else None,
+                    delta_det=self.delta_cert_public,
                     noise_mode=self.noise_mode,
                     beta=self.beta,
                     projector_rank=self.projector_rank,

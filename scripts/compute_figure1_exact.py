@@ -485,7 +485,8 @@ def propagate_influence_exact(
         eta = rec["eta"]
 
         if eta == 0 or "sample_indices" not in rec:
-            # 无法计算 HVP，使用近似
+            # 衰减传播向量，后续 HVP 也要包含本步的近似衰减。
+            v = 0.99 * v
             influence_norms.append(influence_norms[-1] * 0.99)
             continue
 
@@ -510,6 +511,7 @@ def propagate_influence_exact(
 
         except Exception as e:
             logger.warning(f"Error at step {current_step}: {e}")
+            v = 0.99 * v
             influence_norms.append(influence_norms[-1] * 0.99)
 
     return influence_norms, spectral_norms
@@ -709,8 +711,10 @@ def main():
             for step in target_steps:
                 logger.info(f"Computing exact propagation from step {step}...")
 
-                # 加载从 start_step 到 start_step + max_lag 的所有步骤
-                propagation_steps = [s for s in all_step_ids if step <= s < step + args.max_propagation_lag]
+                # 传播还需要缺少 sample_indices 的中间步骤，不能只加载可采样的步骤。
+                propagation_steps = list(
+                    range(step, step + args.max_propagation_lag + 1)
+                )
                 logger.info(f"Loading {len(propagation_steps)} steps for propagation...")
 
                 propagation_records = loader.load_steps(propagation_steps)
